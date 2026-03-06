@@ -1,0 +1,27 @@
+{
+  "name": "DOSEUP",
+  "short_name": "DOSEUP",
+  "description": "Intelligent Medication Adherence System for Elderly Care",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#0c4a6e",
+  "theme_color": "#0ea5e9",
+  "orientation": "portrait-primary",
+  "icons": [],
+  "categories": ["health", "medical", "productivity"],
+  "screenshots": [],
+  "shortcuts": [
+    {
+      "name": "Dashboard",
+      "short_name": "Dashboard",
+      "description": "View today's medications",
+      "url": "/dashboard"
+    },
+    {
+      "name": "Assistant",
+      "short_name": "Ask AI",
+      "description": "Ask AI health questions",
+      "url": "/assistant"
+    }
+  ]
+}

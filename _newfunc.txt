@@ -1,0 +1,125 @@
+﻿def _detect_pill_shape(bgr: np.ndarray) -> Optional[Prediction]:
+    H, W = bgr.shape[:2]
+    # Full image is the scan zone (frontend already crops to the scan box)
+    mx,  my  = 0, 0
+    mx2, my2 = W, H
+
+    # Bilateral filter: preserves edges while smoothing skin texture noise
+    smooth = cv2.bilateralFilter(bgr, d=9, sigmaColor=55, sigmaSpace=55)
+    gray   = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY)
+    # CLAHE: boost contrast so pill edges stand out in any lighting
+    clahe  = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    gray   = clahe.apply(gray)
+    blur   = cv2.GaussianBlur(gray, (5, 5), 1.2)
+
+    AREA_MIN = W * H * 0.004
+    AREA_MAX = W * H * 0.70
+
+    def interior_std(cnt):
+        """Stddev of blur values inside contour. Pills=smooth(<30); hands=textured(>40)."""
+        mask = np.zeros((H, W), np.uint8)
+        cv2.drawContours(mask, [cnt], -1, 255, -1)
+        vals = blur[mask == 255]
+        return float(np.std(vals)) if len(vals) > 20 else 999.0
+
+    def score_cnt(cnt):
+        area = cv2.contourArea(cnt)
+        if area < AREA_MIN or area > AREA_MAX:
+            return None
+        peri = cv2.arcLength(cnt, True)
+        if peri < 10:
+            return None
+        circ = (4 * 3.14159 * area) / (peri * peri)
+        if circ < 0.20:
+            return None
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        cx, cy = bx + bw / 2.0, by + bh / 2.0
+        if not (mx <= cx <= mx2 and my <= cy <= my2):
+            return None
+        asp = min(bw, bh) / max(bw, bh) if max(bw, bh) > 0 else 0
+        if asp < 0.20:
+            return None
+        hull_area = cv2.contourArea(cv2.convexHull(cnt))
+        convexity = area / hull_area if hull_area > 0 else 0
+        if convexity < 0.65:
+            return None
+        # Interior smoothness — the most important pill discriminator
+        std = interior_std(cnt)
+        if std > 52:          # too textured = hand/background, not a pill
+            return None
+        smooth_score = max(0.0, 1.0 - std / 52.0)
+        score = circ * 0.35 + asp * 0.20 + convexity * 0.15 + smooth_score * 0.30
+        conf  = min(0.95, 0.40 + circ * 0.25 + asp * 0.10 + convexity * 0.08 + smooth_score * 0.12)
+        return score, conf, cx, cy, float(bw), float(bh)
+
+    best_pred: Optional[Prediction] = None
+    best_score = 0.0
+
+    def try_contours(cnts):
+        nonlocal best_pred, best_score
+        for cnt in cnts:
+            r = score_cnt(cnt)
+            if r is None:
+                continue
+            score, conf, cx, cy, bw, bh = r
+            if score > best_score:
+                best_score = score
+                best_pred = Prediction(label="pill", confidence=conf,
+                    x=cx, y=cy, width=bw, height=bh)
+
+    # Method A: Canny edges
+    edges = cv2.Canny(blur, 12, 55)
+    edges = cv2.dilate(edges, None, iterations=2)
+    cnts_a, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    try_contours(cnts_a)
+    if best_pred:
+        print(f"[pill-server] Canny: conf={best_pred.confidence:.2f}  score={best_score:.2f}")
+        return best_pred
+
+    # Method B: Adaptive threshold
+    thr = cv2.adaptiveThreshold(blur, 255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 6)
+    k   = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    thr = cv2.morphologyEx(thr, cv2.MORPH_CLOSE, k, iterations=2)
+    thr = cv2.morphologyEx(thr, cv2.MORPH_OPEN,  k, iterations=1)
+    cnts_b, _ = cv2.findContours(thr, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    try_contours(cnts_b)
+    if best_pred:
+        print(f"[pill-server] AdaptThresh: conf={best_pred.confidence:.2f}  score={best_score:.2f}")
+        return best_pred
+
+    # Method C: Otsu
+    _, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    k2   = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    otsu = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, k2, iterations=2)
+    otsu = cv2.morphologyEx(otsu, cv2.MORPH_OPEN,  k2, iterations=1)
+    cnts_c, _ = cv2.findContours(otsu, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    try_contours(cnts_c)
+    if best_pred:
+        print(f"[pill-server] Otsu: conf={best_pred.confidence:.2f}  score={best_score:.2f}")
+        return best_pred
+
+    # Method D: Hough circles
+    circles = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT,
+        dp=1.2, minDist=20, param1=30, param2=18,
+        minRadius=int(min(W, H) * 0.025),
+        maxRadius=int(min(W, H) * 0.45))
+    if circles is not None:
+        circles = np.round(circles[0, :]).astype(int)
+        for (cx, cy, r) in circles:
+            cnt_circle = []
+            for angle in range(0, 360, 10):
+                import math
+                px = int(cx + r * math.cos(math.radians(angle)))
+                py = int(cy + r * math.sin(math.radians(angle)))
+                cnt_circle.append([[px, py]])
+            cnt_np = np.array(cnt_circle, dtype=np.int32)
+            res = score_cnt(cnt_np)
+            if res is not None:
+                score, conf, *_ = res
+                print(f"[pill-server] Hough: r={r}  conf={conf:.2f}")
+                return Prediction(label="pill", confidence=conf,
+                    x=float(cx), y=float(cy), width=float(r*2), height=float(r*2))
+
+    print("[pill-server] No pill detected")
+    return None
